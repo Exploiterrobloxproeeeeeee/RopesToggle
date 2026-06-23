@@ -1,0 +1,257 @@
+-- Entirely self-contained client-sided VR Attachment Tool
+-- Place this inside StarterPlayerScripts or StarterGui.
+
+local UserInputService = game:GetService("UserInputService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local localPlayer = Players.LocalPlayer
+
+-- Tool States
+local isToolActive = false
+local currentMode = "Rope" -- Modes: "Rope", "Constraint", "Weld", "Remover"
+local modesList = {"Rope", "Constraint", "Weld", "Remover"}
+local currentModeIndex = 1
+
+-- Attachment Tracking
+local firstTargetPart = nil
+local firstTargetPoint = nil 
+
+-- Dynamically Created UI References
+local screenGui = nil
+local toggleButton = nil
+local textIndicator = nil
+
+----------------------------------------
+-- UI Auto-Creation Function
+----------------------------------------
+local function buildInterface()
+	screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "ClientVRToolGui"
+	screenGui.ResetOnSpawn = false
+	
+	toggleButton = Instance.new("TextButton")
+	toggleButton.Name = "ToggleTool"
+	toggleButton.Size = UDim2.new(0, 160, 0, 50)
+	toggleButton.Position = UDim2.new(0, 20, 0, 20)
+	toggleButton.BackgroundColor3 = Color3.fromRGB(200, 0, 0)
+	toggleButton.Text = "VR Tool: OFF"
+	toggleButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	toggleButton.Font = Enum.Font.SourceSansBold
+	toggleButton.TextSize = 20
+	toggleButton.BorderSizePixel = 0
+	
+	local uicorner = Instance.new("UICorner")
+	uicorner.CornerRadius = UDim.new(0, 8)
+	uicorner.Parent = toggleButton
+	
+	toggleButton.Parent = screenGui
+	screenGui.Parent = localPlayer:WaitForChild("PlayerGui")
+end
+
+----------------------------------------
+-- Helper: Get Workspace Right Arm
+----------------------------------------
+local function getRightArm()
+	local character = localPlayer.Character
+	if character then
+		return character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
+	end
+	return nil
+end
+
+----------------------------------------
+-- 3D Text Indicator Setup (Positioned on Front)
+----------------------------------------
+local function updateIndicatorText()
+	if not textIndicator then return end
+	textIndicator.TextLabel.Text = "Mode: " .. currentMode
+end
+
+local function createIndicator()
+	local rightArm = getRightArm()
+	if not rightArm or textIndicator then return end
+	
+	local bGui = Instance.new("BillboardGui")
+	bGui.Name = "VRModeIndicator"
+	bGui.Size = UDim2.new(0, 200, 0, 50)
+	
+	-- Offsets the text 1 stud forward (-1 on Z axis relative to arm face) 
+	-- so it rests on the front of your arm without blocking the ray center line.
+	bGui.StudsOffset = Vector3.new(0, 0, -1) 
+	
+	bGui.AlwaysOnTop = true -- Ensures it renders on top of everything visually
+	bGui.Parent = rightArm
+	
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, 0, 1, 0)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = Color3.fromRGB(0, 255, 255) -- Cyan glow look
+	label.TextSize = 24
+	label.Font = Enum.Font.SourceSansBold
+	label.TextStrokeTransparency = 0.4
+	label.Parent = bGui
+	
+	textIndicator = bGui
+	updateIndicatorText()
+end
+
+local function destroyIndicator()
+	if textIndicator then
+		textIndicator:Destroy()
+		textIndicator = nil
+	end
+end
+
+----------------------------------------
+-- Raycasting from VR Right Arm
+----------------------------------------
+local function performRaycast()
+	local rightArm = getRightArm()
+	if not rightArm then return nil, nil end
+	
+	local rayOrigin = rightArm.Position
+	local rayDirection = rightArm.CFrame.LookVector * 150
+	
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+	
+	-- Added textIndicator to the ignore list explicitly so it never interferes with the raycast
+	local ignoreList = {localPlayer.Character}
+	if textIndicator then
+		table.insert(ignoreList, textIndicator)
+	end
+	raycastParams.FilterDescendantsInstances = ignoreList
+	
+	local raycastResult = Workspace:Raycast(rayOrigin, rayDirection, raycastParams)
+	if raycastResult then
+		return raycastResult.Instance, raycastResult.Position
+	end
+	return nil, nil
+end
+
+----------------------------------------
+-- Client-Sided Local Builders
+----------------------------------------
+local function createRopeBeam(partA, posA, partB, posB)
+	local attA = Instance.new("Attachment")
+	attA.WorldPosition = posA
+	attA.Parent = partA
+	
+	local attB = Instance.new("Attachment")
+	attB.WorldPosition = posB
+	attB.Parent = partB
+	
+	local beam = Instance.new("Beam")
+	beam.Attachment0 = attA
+	beam.Attachment1 = attB
+	beam.Color = ColorSequence.new(Color3.fromRGB(150, 120, 90))
+	beam.Width0 = 0.12
+	beam.Width1 = 0.12
+	
+	beam.CurveSize0 = 1.2 
+	beam.CurveSize1 = -1.2
+	
+	beam.Parent = partA
+end
+
+local function createConstraintOrWeld(partA, posA, partB, posB, mode)
+	local attA = Instance.new("Attachment")
+	attA.WorldPosition = posA
+	attA.Parent = partA
+	
+	local attB = Instance.new("Attachment")
+	attB.WorldPosition = posB
+	attB.Parent = partB
+	
+	if mode == "Constraint" then
+		local spring = Instance.new("SpringConstraint")
+		spring.Attachment0 = attA
+		spring.Attachment1 = attB
+		spring.LimitsEnabled = true
+		spring.MaxLength = (posA - posB).Magnitude
+		spring.FreeLength = (posA - posB).Magnitude
+		spring.Parent = partA
+	elseif mode == "Weld" then
+		local weld = Instance.new("WeldConstraint")
+		weld.Part0 = partA
+		weld.Part1 = partB
+		weld.Parent = partA
+	end
+end
+
+local function handleRemover(targetPart)
+	if not targetPart then return end
+	for _, child in ipairs(targetPart:GetChildren()) do
+		if child:IsA("Constraint") or child:IsA("WeldConstraint") or child:IsA("Beam") or child:IsA("Attachment") then
+			child:Destroy()
+		end
+	end
+end
+
+----------------------------------------
+-- Core Input Engine
+----------------------------------------
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not isToolActive then return end
+	
+	if input.KeyCode == Enum.KeyCode.ButtonB then
+		currentModeIndex = currentModeIndex + 1
+		if currentModeIndex > #modesList then currentModeIndex = 1 end
+		currentMode = modesList[currentModeIndex]
+		
+		updateIndicatorText()
+		return
+	end
+	
+	if input.KeyCode == Enum.KeyCode.ButtonR2 then
+		local targetPart, targetPos = performRaycast()
+		
+		if currentMode == "Remover" then
+			handleRemover(targetPart)
+			return
+		end
+		
+		if targetPart and targetPos then
+			if not firstTargetPart then
+				firstTargetPart = targetPart
+				firstTargetPoint = targetPos
+			else
+				if currentMode == "Rope" then
+					createRopeBeam(firstTargetPart, firstTargetPoint, targetPart, targetPos)
+				else
+					createConstraintOrWeld(firstTargetPart, firstTargetPoint, targetPart, targetPos, currentMode)
+				end
+				firstTargetPart = nil
+				firstTargetPoint = nil
+			end
+		end
+	end
+end)
+
+-- Runtime Init Execution
+buildInterface()
+
+toggleButton.MouseButton1Click:Connect(function()
+	isToolActive = not isToolActive
+	
+	if isToolActive then
+		toggleButton.Text = "VR Tool: ON"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(0, 200, 0)
+		createIndicator()
+	else
+		toggleButton.Text = "VR Tool: OFF"
+		toggleButton.BackgroundColor3 = Color3.fromRGB(200, 0, 0)
+		destroyIndicator()
+		firstTargetPart = nil
+		firstTargetPoint = nil
+	end
+end)
+
+localPlayer.CharacterAdded:Connect(function()
+	if isToolActive then
+		task.wait(1)
+		createIndicator()
+	end
+end)
